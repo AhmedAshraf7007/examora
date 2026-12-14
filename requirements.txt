@@ -1,0 +1,19 @@
+# Direct dependencies of the examora package, pinned to the versions installed
+# and tested in .venv (Python 3.12.10, Windows 11, 2026-10-24).
+# DeepFace runs on the ONNX backend here: TensorFlow is NOT required.
+deepface==0.0.102
+onnxruntime==1.31.0
+opencv-python==4.11.0.86
+numpy==2.5.4
+
+# Behaviour monitoring (phone detection + eye tracking), added 2026-11-22.
+# Phone detection (YOLO11n ONNX) runs on the onnxruntime above: no PyTorch needed.
+# Eye tracking needs MediaPipe, which must be installed SEPARATELY with --no-deps:
+#     pip install --no-deps mediapipe==1.2.3
+# (its declared dependency opencv-contrib-python would replace the cv2 package of
+# opencv-python above, i.e. the OpenCV build used for YuNet / Haar face detection).
+# These are the MediaPipe runtime dependencies that are safe to install normally:
+absl-py==2.5.1
+flatbuffers==25.12.19
+certifi==2026.7.22
+matplotlib==3.11.2

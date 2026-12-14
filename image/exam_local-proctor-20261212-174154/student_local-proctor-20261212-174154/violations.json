@@ -1,0 +1,31 @@
+{
+  "student_id": "local-proctor-20261212-174154",
+  "exam_id": "local-proctor-20261212-174154",
+  "ids_temporary": true,
+  "violations": [
+    {
+      "violation_id": "V001",
+      "violation_type": "multiple_faces",
+      "event_type": "MULTIPLE_FACES",
+      "timestamp": "2026-12-12T17:42:00",
+      "student_id": "local-proctor-20261212-174154",
+      "exam_id": "local-proctor-20261212-174154",
+      "session_id": "proctor-20261212-174154",
+      "ids_temporary": true,
+      "screenshot": "screenshots/multiple_faces_001_20261212-174200.jpg",
+      "video": "videos/multiple_faces_001_20261212-174200.mp4",
+      "confidence": null,
+      "score": null,
+      "details": "2 faces visible for at least 3s",
+      "video_status": "saved",
+      "review_status": "PENDING",
+      "video_frames": 62,
+      "video_codec": "h264",
+      "video_fps": 8.81,
+      "video_seconds": 7.04,
+      "seconds_before": 4.66,
+      "seconds_after": 2.27,
+      "video_note": "truncated: the exam ended before the clip was complete"
+    }
+  ]
+}
