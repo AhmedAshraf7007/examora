@@ -1,0 +1,8 @@
+# Examora AI service (FastAPI integration with the website), on top of the AI itself.
+# Pinned to the versions installed and tested in .venv (Python 3.12.10, Windows 11, 2026-12-26).
+#     pip install -r requirements.txt -r requirements-api.txt
+-r requirements.txt
+fastapi==0.168.5
+uvicorn[standard]==0.58.0      # ASGI server; [standard] adds the `websockets` backend
+websockets==17.4
+httpx==0.29.0                  # tests only (fastapi.testclient)

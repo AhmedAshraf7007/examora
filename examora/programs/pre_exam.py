@@ -22,11 +22,14 @@ the periodic identity checks; those are Program 2 (exam_proctoring.py).
 Run:      python pre_exam_verification.py
 From code:  from examora.programs.pre_exam import verify
             result = verify()          # result.verified is True / False
+Frames from elsewhere (the FastAPI server / the website camera, no webcam opened):
+            PreExamProcessor(settings, session_id).process_pre_exam_frame(frame)
 """
 
 import argparse
 import json
 import sys
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -36,9 +39,10 @@ from ..config import Settings
 from ..events import EventLogger, EventType
 from ..identity import IdentityStatus
 from ..monitor import PRE_EXAM_STAGE, ExamSession, Phase
-from .common import (EXIT_ALREADY_RUNNING, EXIT_NOT_VERIFIED, EXIT_OK, Devices, LoopResult,
-                     add_common_arguments, camera_lock, check_settings, close_window,
-                     run_camera_session, settings_from_args, setup_error)
+from .common import (EXIT_ALREADY_RUNNING, EXIT_NOT_VERIFIED, EXIT_OK, EXIT_SETUP, Devices,
+                     FrameProcessor, LoopResult, add_common_arguments, camera_lock,
+                     check_settings, close_window, require_settings, run_camera_session,
+                     session_view, settings_from_args, setup_error)
 
 WINDOW = "Examora - Program 1: Identity Verification"
 NOTE = "local result only - no exam access is granted by this program"
@@ -101,6 +105,120 @@ def _result(loop: LoopResult, session_id: str) -> VerificationResult:
                               identity.best_distance if identity else None, code, session_id)
 
 
+def _pre_exam_session_factory(settings: Settings, logger: EventLogger):
+    return lambda worker, landmarks, stop: ExamSession(settings, logger, worker, landmarks,
+                                                       stage=PRE_EXAM_STAGE)
+
+
+class PreExamProcessor:
+    """
+    PROGRAM 1 without a webcam: the frames come from the caller (the FastAPI server
+    receives them from the browser). Same ExamSession(stage="pre_exam"), same models,
+    thresholds, head-turn challenge, 3 attempts and proctor reset as verify().
+
+        p = PreExamProcessor(settings, session_id="S1")   # raises SetupError if unusable
+        p.start()                                         # models load in the background
+        view = p.process_pre_exam_frame(frame)            # every frame (BGR ndarray)
+        if view["done"]: ...                              # p.result is the VerificationResult
+
+    On success the model worker is stopped and every model thread released at once:
+    nothing keeps running after the verification has passed.
+    """
+
+    def __init__(self, settings: Settings, session_id: str, devices: Optional[Devices] = None,
+                 logger: Optional[EventLogger] = None):
+        self.settings = settings
+        self.session_id = session_id
+        self.logger = logger or EventLogger(settings.log_file, session_id=session_id)
+        require_settings(settings, self.logger)
+        self.processor = FrameProcessor(settings, self.logger, devices or Devices(),
+                                        _pre_exam_session_factory(settings, self.logger))
+        self.result: Optional[VerificationResult] = None
+        self._last_view: Optional[dict] = None
+
+    @property
+    def session(self) -> Optional[ExamSession]:
+        return self.processor.session
+
+    def start(self) -> None:
+        if self.processor.detector.warning:
+            self.logger.log(EventType.DETECTOR_FALLBACK, self.processor.detector.warning)
+        self.logger.log(EventType.SESSION_STARTED,
+                        f"PROGRAM 1 pre-exam verification (frames from the website); "
+                        f"reference={self.settings.reference_image.name}")
+        self.processor.start()
+
+    def process_pre_exam_frame(self, frame, now: Optional[float] = None) -> dict:
+        """Process one frame; returns what the student should see plus the result fields."""
+        if self.result is not None:
+            return self.result_view()
+        now = time.monotonic() if now is None else now
+        analysis = self.processor.process(frame, now)
+        session = self.session
+        done = _finished(session, now)
+        view = session_view(session, analysis, now)
+        banner = _banner(session)
+        if banner:
+            view["alerts"].insert(0, banner)
+        if done is not None:
+            self._finish(LoopResult(session, done[0], done[1]))
+            return dict(view, **self.result_view())
+        outcome = session.last_outcome
+        view.update(
+            program="pre_exam",
+            status=self._status(session),
+            attempt=session.pre_exam_attempts,
+            max_attempts=self.settings.max_pre_exam_attempts,
+            check_in_progress=session.run is not None,
+            face_verified=(None if outcome is None
+                           else outcome.identity is IdentityStatus.MATCH),
+            liveness_passed=(None if outcome is None else
+                             outcome.liveness.startswith("LIVE") and outcome.challenge_passed),
+            access_granted=False,
+            done=False)
+        self._last_view = view
+        return view
+
+    @staticmethod
+    def _status(session: ExamSession) -> str:
+        if session.phase is Phase.STARTING:
+            return "loading"
+        if session.phase is Phase.BLOCKED:
+            return "blocked"            # 3 attempts failed: proctor_reset() allows new ones
+        if session.challenge is not None:
+            return "challenge"
+        return "in_progress"
+
+    def proctor_reset(self, now: Optional[float] = None) -> bool:
+        """The existing proctor retry (R key): new attempts after a BLOCKED session."""
+        if self.result is not None or self.session is None:
+            return False
+        return self.session.proctor_reset(time.monotonic() if now is None else now)
+
+    def stop(self, reason: str = "stopped before verification finished") -> VerificationResult:
+        """End the verification now (not verified unless it had already passed)."""
+        if self.result is None:
+            self._finish(LoopResult(self.session, reason, EXIT_NOT_VERIFIED, quit_by_user=True))
+        return self.result
+
+    def _finish(self, loop: LoopResult) -> None:
+        self.processor.stop()           # worker + model threads released immediately
+        self.result = _result(loop, self.session_id)
+        self.logger.log(EventType.SESSION_ENDED,
+                        f"PROGRAM 1 finished: verified={self.result.verified}; "
+                        f"{self.result.reason}; models released",
+                        "PASSED" if self.result.verified else "NOT_VERIFIED")
+
+    def result_view(self) -> dict:
+        r = self.result
+        return {"program": "pre_exam",
+                "status": "success" if r.verified else
+                          ("setup_error" if r.exit_code == EXIT_SETUP else "failed"),
+                "face_verified": r.face_valid, "liveness_passed": r.is_live,
+                "access_granted": r.verified, "done": True,
+                "result": asdict(r)}
+
+
 def verify(settings: Optional[Settings] = None, devices: Optional[Devices] = None,
            success_display_seconds: float = 1.5) -> VerificationResult:
     """Run Program 1 in this process and return its local result. The webcam, the
@@ -125,9 +243,7 @@ def verify(settings: Optional[Settings] = None, devices: Optional[Devices] = Non
         logger.log(EventType.SESSION_STARTED,
                    f"PROGRAM 1 pre-exam verification; reference={settings.reference_image.name}")
         loop = run_camera_session(
-            settings, logger, devices,
-            lambda worker, landmarks, stop: ExamSession(settings, logger, worker, landmarks,
-                                                        stage=PRE_EXAM_STAGE),
+            settings, logger, devices, _pre_exam_session_factory(settings, logger),
             _finished, WINDOW, banner=_banner,
             quit_code=lambda session: EXIT_NOT_VERIFIED)
         # The webcam, the model thread and the module threads are released here.

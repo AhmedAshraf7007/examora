@@ -261,7 +261,11 @@ Test mode changes the interval only for that run; `config.py` keeps 300 s.
 
 - **Exit codes:** 0 OK / verified · 1 not verified · 3 webcam problem · 5 another Examora camera program is already running · 6 exam terminated · 7 setup problem (models, registered photo, configuration).
 - **Only one camera program at a time:** an operating-system lock (`logs/.examora_camera.lock`) stops Program 1 and Program 2 from using the webcam simultaneously. It's released automatically when a program ends, even after a crash.
-- **Not connected yet** (comes with the backend later): Program 2 doesn't check that Program 1 succeeded, and both use the local registered photo `image/test2.jpeg`.
+- **Standalone (command-line) mode:** Program 2 doesn't check that Program 1 succeeded, and both use the local registered photo `image/test2.jpeg`. Through the website integration below, Program 2 starts only after a passed Program 1 for the same student and exam, and the backend sends each student's own photo.
+
+### Website integration (FastAPI)
+
+The website's camera can feed both programs, with no webcam opened by Python. `python run_api.py` starts a FastAPI service. The browser sends JPEG frames over a WebSocket, and the same AI (`PreExamProcessor.process_pre_exam_frame` / `ExamMonitoringProcessor.process_exam_frame`, built on the same `ExamSession`) returns JSON results. Warnings and evidence go to the main backend. The protocol, frontend and backend integration, security, deployment and testing are described in **[docs/API.md](docs/API.md)**. A browser client is in `web/examora-client.js`.
 
 ## Violation evidence (Program 2)
 

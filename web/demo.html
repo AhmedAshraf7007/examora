@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Examora AI - integration test page (development only)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f4f5f7; color: #1d2330; }
+  header { background: #1d2330; color: #fff; padding: 12px 20px; }
+  header small { color: #f6c343; }
+  main { display: grid; grid-template-columns: 660px 1fr; gap: 20px; padding: 20px; }
+  .stage { position: relative; width: 640px; height: 480px; background: #000; border-radius: 8px; overflow: hidden; }
+  video { width: 640px; height: 480px; transform: scaleX(-1); /* mirror the PREVIEW only; frames sent are not mirrored */ }
+  .banner { position: absolute; left: 0; right: 0; top: 0; padding: 10px; font-weight: 600; text-align: center; background: rgba(0,0,0,.55); color: #fff; }
+  .banner.OK { background: rgba(30,140,60,.85); } .banner.WARN { background: rgba(200,140,0,.85); }
+  .banner.ALERT { background: rgba(190,30,30,.9); } .banner.INFO { background: rgba(30,90,190,.85); }
+  .challenge { position: absolute; bottom: 70px; left: 0; right: 0; text-align: center; font-size: 26px; font-weight: 700; color: #fff; text-shadow: 0 2px 6px #000; }
+  .alerts { position: absolute; bottom: 8px; left: 8px; right: 8px; }
+  .alerts div { background: rgba(190,30,30,.9); color: #fff; padding: 6px 10px; border-radius: 6px; margin-top: 4px; font-weight: 600; }
+  section { background: #fff; border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  label { display: block; font-size: 13px; margin: 6px 0 2px; color: #555; }
+  input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #ccd; border-radius: 4px; }
+  button { margin: 8px 6px 0 0; padding: 8px 14px; border: 0; border-radius: 5px; background: #2456d6; color: #fff; cursor: pointer; }
+  button:disabled { background: #9aa6c4; cursor: default; }
+  button.stop { background: #c0392b; }
+  pre { background: #10141c; color: #cde; padding: 10px; border-radius: 6px; max-height: 260px; overflow: auto; font-size: 12px; }
+  .warn { background: #fff4d6; border-left: 4px solid #f0b400; padding: 8px 10px; font-size: 13px; }
+  ul.violations li { margin-bottom: 6px; } img.shot { max-width: 320px; display: block; margin-top: 4px; }
+</style>
+</head>
+<body>
+<header><b>Examora AI service - integration test page</b> <small>DEVELOPMENT ONLY</small></header>
+<main>
+  <div>
+    <div class="stage">
+      <video id="camera" autoplay muted playsinline></video>
+      <div id="banner" class="banner">Camera off</div>
+      <div id="challenge" class="challenge"></div>
+      <div id="alerts" class="alerts"></div>
+    </div>
+    <section>
+      <b>Last AI result</b>
+      <pre id="last">-</pre>
+    </section>
+  </div>
+  <div>
+    <section>
+      <div class="warn">This page plays BOTH roles: the main backend (it uses the API key to create
+        sessions) and the student's browser. In the real website the API key stays on the backend
+        and the browser only receives <code>websocket_path</code> + <code>client_token</code>.</div>
+      <label>API key (dev mode: dev-key)</label><input id="apiKey" value="dev-key">
+      <label>Student id</label><input id="studentId" value="student-1">
+      <label>Exam id</label><input id="examId" value="exam-1">
+      <label>Registered photo of the student (JPEG/PNG)</label><input id="photo" type="file" accept="image/*">
+      <label>Random validation interval for this test (seconds, empty = 300)</label><input id="interval" placeholder="300" value="60">
+      <button id="btnPre">1. Start pre-exam verification</button>
+      <button id="btnMon" disabled>2. Start exam monitoring</button>
+      <button id="btnStop" class="stop" disabled>3. Stop monitoring (exam finished)</button>
+    </section>
+    <section><b>Warnings (violations)</b><ul id="violations" class="violations"></ul></section>
+    <section><b>Log</b><pre id="log"></pre></section>
+  </div>
+</main>
+<script src="/demo/examora-client.js"></script>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const http = location.origin;
+  const ws = http.replace(/^http/, "ws");
+  let client = null, preSession = null, monSession = null;
+  const run = Date.now().toString(36);
+
+  function log(text) { $("log").textContent = new Date().toLocaleTimeString() + "  " + text + "\n" + $("log").textContent; }
+
+  async function api(method, path, body) {
+    const response = await fetch(http + path, {
+      method, headers: { "Content-Type": "application/json", "X-API-Key": $("apiKey").value },
+      body: body ? JSON.stringify(body) : undefined });
+    const data = await response.json();
+    if (!response.ok) throw new Error(`${response.status} ${data.error || ""}: ${data.message || JSON.stringify(data)}`);
+    return data;
+  }
+
+  function readPhoto() {
+    const file = $("photo").files[0];
+    if (!file) return Promise.resolve(null);
+    return new Promise((resolve) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.readAsDataURL(file); });
+  }
+
+  function render(result) {
+    $("last").textContent = JSON.stringify(result, null, 2);
+    const banner = $("banner");
+    banner.textContent = result.status_message || result.status;
+    banner.className = "banner " + (result.status_level || "");
+    $("challenge").textContent = result.challenge ? result.challenge.instruction : "";
+    $("alerts").innerHTML = (result.alerts || []).map((a) => `<div>${a}</div>`).join("");
+    (result.new_violations || []).forEach(showViolation);
+  }
+
+  function showViolation(v) {
+    const li = document.createElement("li");
+    li.textContent = `#${v.warning_number} ${v.violation_type} at ${v.timestamp} - ${v.details}`;
+    $("violations").prepend(li);
+    if (v.evidence && v.evidence.screenshot_url) {      // backend role: fetch evidence with the key
+      setTimeout(async () => {
+        const r = await fetch(http + v.evidence.screenshot_url, { headers: { "X-API-Key": $("apiKey").value } });
+        if (r.ok) { const img = document.createElement("img"); img.className = "shot"; img.src = URL.createObjectURL(await r.blob()); li.appendChild(img); }
+      }, 1000);
+    }
+  }
+
+  function startClient(session, onFinal) {
+    if (client) client.stop();
+    client = new ExamoraCameraClient({
+      aiServerUrl: ws, websocketPath: session.websocket_path, clientToken: session.client_token,
+      video: $("camera"), fps: session.recommended_fps,
+      onResult: render,
+      onFinal: (f) => { render(f); log("FINAL " + JSON.stringify(f).slice(0, 300)); onFinal(f); },
+      onError: (e) => log("error: " + JSON.stringify(e)),
+      onStatus: (s) => log("connection: " + s),
+    });
+    return client.startCamera().then(() => client.connect());
+  }
+
+  $("btnPre").onclick = async () => {
+    try {
+      preSession = await api("POST", "/pre-exam", {
+        student_id: $("studentId").value, exam_id: $("examId").value,
+        session_id: "pre-" + run + "-" + Math.floor(Math.random() * 1e6), reference_image: await readPhoto() });
+      log("pre-exam session " + preSession.session_id + " created");
+      await startClient(preSession, (f) => {
+        if (f.access_granted) { log("ACCESS GRANTED - pre-exam program stopped"); $("btnMon").disabled = false; }
+        else log("not verified: " + f.status);
+      });
+    } catch (e) { log(String(e)); }
+  };
+
+  $("btnMon").onclick = async () => {
+    try {
+      const interval = parseFloat($("interval").value);
+      monSession = await api("POST", "/exam-monitoring", {
+        student_id: $("studentId").value, exam_id: $("examId").value,
+        session_id: "mon-" + run + "-" + Math.floor(Math.random() * 1e6),
+        pre_exam_session_id: preSession.session_id, reference_image: await readPhoto(),
+        options: interval && interval !== 300 ? { test_mode_interval: interval } : {} });
+      log("monitoring session " + monSession.session_id + " created");
+      $("btnStop").disabled = false; $("btnMon").disabled = true;
+      await startClient(monSession, (f) => { log(f.terminated ? "EXAM TERMINATED: " + f.termination_reason : "monitoring ended"); $("btnStop").disabled = true; });
+    } catch (e) { log(String(e)); }
+  };
+
+  $("btnStop").onclick = async () => {
+    try {
+      const final = await api("POST", "/stop-monitoring", { session_id: monSession.session_id, reason: "exam finished" });
+      log("stopped: " + JSON.stringify(final.summary));
+      if (client) client.stop();
+      $("btnStop").disabled = true;
+    } catch (e) { log(String(e)); }
+  };
+</script>
+</body>
+</html>

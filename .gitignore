@@ -12,3 +12,6 @@ logs/
 .idea/
 Thumbs.db
 .DS_Store
+
+# FastAPI service data (registered photos, per-session logs, evidence)
+server_data/

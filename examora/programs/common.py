@@ -2,8 +2,10 @@
 programs/common.py
 ==================
 What Program 1 (pre_exam.py) and Program 2 (exam_proctoring.py) share: the
-command-line settings, the exit codes and the camera loop - the same loop as
-app.py (one webcam, face detection on every frame, ExamSession, preview window).
+command-line settings, the exit codes, the per-frame AI pipeline (FrameProcessor,
+independent of the frame source) and the camera loop - the same loop as app.py
+(one webcam, face detection on every frame, ExamSession, preview window).
+The FastAPI server (examora/api) feeds browser frames into the same FrameProcessor.
 
 The loop ends as soon as `finished()` says the program's job is done, and
 ALWAYS releases the webcam, the model worker thread, the module threads and the
@@ -22,7 +24,7 @@ import cv2
 
 from ..camera import Camera, FrameStore
 from ..config import DEFAULT_SETTINGS, PROJECT_ROOT, Settings
-from ..detection import FaceDetector
+from ..detection import ISSUE_MESSAGES, FaceDetector
 from ..events import EventLogger, EventType
 from ..monitor import ExamSession, Phase
 from ..preview import render
@@ -95,6 +97,38 @@ def setup_error(session: ExamSession) -> Optional[Tuple[str, int]]:
     return None
 
 
+class SetupError(RuntimeError):
+    """The settings or the registered photo are unusable (frame-fed processors)."""
+
+
+def require_settings(settings: Settings, logger: EventLogger) -> None:
+    """check_settings() for the frame-fed processors: raises SetupError instead of a code."""
+    if check_settings(settings, logger) is not None:
+        problems = settings.validate() or [f"registered photo not found: {settings.reference_image}"]
+        raise SetupError("; ".join(problems))
+
+
+def session_view(session: ExamSession, analysis, now: float) -> Dict[str, object]:
+    """What the preview window shows for this frame, as plain data (for the website):
+    the same status lines, challenge instruction and warning banners."""
+    lines = session.status_lines(now, analysis)
+    prompt = session.challenge_prompt(now)
+    issue = analysis.issue if analysis.face_count == 1 or not analysis.valid else None
+    return {
+        "phase": session.phase.value,
+        "face_count": analysis.face_count,
+        "face_detected": analysis.face_count > 0,
+        "image_issue": issue,
+        "image_issue_message": ISSUE_MESSAGES.get(issue) if issue else None,
+        "status_message": lines[0][0],
+        "status_level": lines[0][1],
+        "verification_message": lines[1][0],
+        "challenge": None if prompt is None else {"instruction": prompt[0],
+                                                  "direction": prompt[1]},
+        "alerts": list(session.alerts(now)),
+    }
+
+
 Finished = Callable[[ExamSession, float], Optional[Tuple[str, int]]]
 SessionFactory = Callable[[object, bool, threading.Event], ExamSession]
 Banner = Callable[[ExamSession], Optional[str]]
@@ -109,6 +143,82 @@ class LoopResult:
     last_frame: object = None     # last frame shown (kept in memory only, never saved)
 
 
+class FrameProcessor:
+    """
+    The AI processing of ONE stream of frames, separated from where the frames come
+    from. The webcam loop below (CLI programs) and the FastAPI server (frames sent
+    by the browser) both feed frames into it; neither the models nor the session
+    rules know the difference.
+
+        processor = FrameProcessor(settings, logger, devices, make_session)  # face detector
+        processor.start()                       # model worker + module threads start loading
+        analysis = processor.process(frame, time.monotonic())   # every frame (BGR ndarray)
+        processor.stop()                        # releases the worker, threads and models
+
+    Per frame (exactly what the camera loop always did): fast face detection, the
+    usable frame is published for the model worker, `frame_hook` (evidence buffer),
+    then ExamSession.update(). Not thread-safe: call it from one thread at a time.
+    """
+
+    def __init__(self, settings: Settings, logger: EventLogger, devices: Devices,
+                 make_session: SessionFactory,
+                 frame_hook: Optional[Callable[..., None]] = None):
+        self.settings = settings
+        self.logger = logger
+        self.devices = devices
+        self.make_session = make_session
+        self.frame_hook = frame_hook
+        self.detector = devices.detector(settings)   # RuntimeError: no face detector at all
+        self.frames: Optional[FrameStore] = None
+        self.stop_event = threading.Event()
+        self.worker = None
+        self.session: Optional[ExamSession] = None
+        self.invalid_streak = 0
+        self.frames_processed = 0
+        self.stopped = False
+
+    def start(self) -> ExamSession:
+        """Create the model worker and the session and start loading the models."""
+        self.frames = FrameStore()
+        self.worker = self.devices.worker(self.settings, self.frames, self.stop_event)
+        self.session = self.make_session(self.worker, self.detector.landmarks_available,
+                                         self.stop_event)
+        self.worker.start()
+        self.session.start()
+        return self.session
+
+    def process(self, frame, now: Optional[float] = None):
+        """Run the existing per-frame pipeline on one BGR frame; returns its FrameAnalysis
+        (`analysis.valid` is False for an empty / malformed frame, which is skipped)."""
+        now = time.monotonic() if now is None else now
+        session = self.session
+        analysis = self.detector.analyze(frame)
+        if not analysis.valid:
+            self.invalid_streak += 1
+            if self.invalid_streak == 30:  # log once per streak, not per frame
+                self.logger.log(EventType.INVALID_FRAME, "camera is delivering invalid frames",
+                                phase=session.phase_name)
+            return analysis
+        self.invalid_streak = 0
+        self.frames_processed += 1
+        self.frames.publish(frame, analysis.primary.box if analysis.usable else None, now)
+        if self.frame_hook is not None:
+            self.frame_hook(frame, analysis, now)
+        session.update(now, analysis, frame)
+        return analysis
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """Stop the model worker and the module threads and release their models."""
+        if self.stopped:
+            return
+        self.stopped = True
+        self.stop_event.set()
+        if self.worker is not None:
+            self.worker.join(timeout=3)       # daemon thread: it cannot block exit anyway
+        if self.session is not None:
+            self.session.stop(timeout=timeout)  # close open incidents, stop module threads
+
+
 def run_camera_session(settings: Settings, logger: EventLogger, devices: Devices,
                        make_session: SessionFactory, finished: Finished, window: str,
                        banner: Optional[Banner] = None,
@@ -121,10 +231,11 @@ def run_camera_session(settings: Settings, logger: EventLogger, devices: Devices
     evidence buffer). Everything is released before this returns."""
     gui = devices.gui
     try:
-        detector = devices.detector(settings)
+        processor = FrameProcessor(settings, logger, devices, make_session, frame_hook)
     except RuntimeError as exc:
         logger.log(EventType.MODEL_INIT_FAILED, str(exc), "FAILED")
         return LoopResult(None, str(exc), EXIT_SETUP)
+    detector = processor.detector
     camera = devices.camera(settings)
     if not camera.open():
         logger.log(EventType.CAMERA_ERROR,
@@ -134,15 +245,11 @@ def run_camera_session(settings: Settings, logger: EventLogger, devices: Devices
     if detector.warning:
         logger.log(EventType.DETECTOR_FALLBACK, detector.warning)
 
-    frames = FrameStore()
-    stop_event = threading.Event()
-    worker = devices.worker(settings, frames, stop_event)
-    session = make_session(worker, detector.landmarks_available, stop_event)
-    worker.start()
-    session.start()
+    session = processor.start()
+    worker = processor.worker
 
     result = LoopResult(session, "closed by the user", EXIT_OK, quit_by_user=True)
-    invalid_streak, debug = 0, False
+    debug = False
     try:
         gui.namedWindow(window)
         while True:
@@ -159,21 +266,11 @@ def run_camera_session(settings: Settings, logger: EventLogger, devices: Devices
                 continue
 
             now = time.monotonic()
-            analysis = detector.analyze(frame)
+            analysis = processor.process(frame, now)
             if not analysis.valid:
-                invalid_streak += 1
-                if invalid_streak == 30:  # log once per streak, not per frame
-                    logger.log(EventType.INVALID_FRAME, "camera is delivering invalid frames",
-                               phase=session.phase_name)
                 if (gui.waitKey(1) & 0xFF) in (ord("q"), ord("Q")):
                     break
                 continue
-            invalid_streak = 0
-
-            frames.publish(frame, analysis.primary.box if analysis.usable else None, now)
-            if frame_hook is not None:
-                frame_hook(frame, analysis, now)
-            session.update(now, analysis, frame)
 
             debug_text = None
             if debug:
@@ -206,9 +303,7 @@ def run_camera_session(settings: Settings, logger: EventLogger, devices: Devices
     except KeyboardInterrupt:
         result = LoopResult(session, "keyboard interrupt", EXIT_OK, quit_by_user=True)
     finally:
-        stop_event.set()
-        worker.join(timeout=3)       # daemon thread: it cannot block exit anyway
-        session.stop(timeout=2)      # close open incidents, stop module threads, release models
+        processor.stop(timeout=2)    # worker, module threads and models released
         camera.release()
     if result.quit_by_user:
         result.exit_code = quit_code(session)

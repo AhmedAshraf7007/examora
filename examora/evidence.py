@@ -352,16 +352,26 @@ class EvidenceEventLogger(EventLogger):
     evidence recorder, which acts only on registered violations."""
 
     def __init__(self, path: Path, session_id: str, recorder: Optional[EvidenceRecorder],
-                 echo: bool = True):
+                 echo: bool = True,
+                 listener: Optional[Callable[[Dict[str, str], Optional[Dict[str, Any]]], None]] = None):
         self.recorder = recorder
+        # Optional: told about every row and its evidence record (None if the row is not
+        # a violation or evidence is off). Used by the FastAPI server to push warnings.
+        self.listener = listener
         super().__init__(path, session_id=session_id, echo=echo)
 
     def log(self, event_type: EventType, details: str = "", result: str = "",
             score: Optional[float] = None, phase: str = "") -> Dict[str, str]:
         row = super().log(event_type, details, result, score, phase)
+        record = None
         if self.recorder is not None:
             try:
-                self.recorder.on_event(row)
+                record = self.recorder.on_event(row)
             except Exception:              # evidence problems must never stop the exam
+                traceback.print_exc()
+        if self.listener is not None:
+            try:
+                self.listener(row, record)
+            except Exception:              # a listener problem must never stop the exam
                 traceback.print_exc()
         return row
